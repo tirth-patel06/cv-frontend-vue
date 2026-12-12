@@ -20,6 +20,7 @@ import { scopeList, switchCircuit } from './circuit'
 import { backUp, scheduleBackup } from './data/backupCircuit'
 import { simulationArea } from './simulationArea'
 import { syncTestbenchWithScope } from './testbench'
+import { partialBeautifyCircuit } from './data/partialBeautify'
 import { SimulatorStore } from '#/store/SimulatorStore/SimulatorStore'
 import { useProjectStore } from '#/store/projectStore'
 
@@ -82,7 +83,14 @@ async function triggerBeautifyCircuit() {
       component.type !== 2, // exclude intermediate nodes
   );
   if (selectedComponents.length > 0) {
-    showError("Partial Beautify is under development.");
+    await triggerPartialBeautifyCircuit(selectedComponents);
+    return;
+  }
+  // The user explicitly selected something, but it contained no beautifiable
+  // circuit components (only Text/intermediate nodes). Do not silently fall
+  // through to a full-circuit beautify.
+  if (selected.length > 0) {
+    showMessage("Selection contains no circuit components to beautify.");
     return;
   }
 
@@ -372,4 +380,231 @@ async function restorePreBeautifyState({
   }
 
   return restored;
+}
+
+/**
+ * Collects child scope canonical hashes in dependency order so scopes containing
+ * SubCircuit components can be canonicalized without missing-child-hash errors.
+ */
+async function collectChildHashes(rootScope, scopeMap, precomputedProject) {
+  const childHashes = new Map();
+  if (precomputedProject?.circuits) {
+    for (const [id, circuit] of Object.entries(precomputedProject.circuits)) {
+      childHashes.set(Number(id), circuit.canonicalHash);
+    }
+    return childHashes;
+  }
+
+  const visited = new Set();
+  async function visit(scope) {
+    const numId = Number(scope.id);
+    if (visited.has(numId)) return;
+    visited.add(numId);
+    for (const sub of scope.SubCircuit ?? []) {
+      const childScope = scopeMap[String(sub.id)];
+      if (childScope) await visit(childScope);
+    }
+    if (scope !== rootScope) {
+      const { canonicalScope } = await canonicaliseScopeWithInstanceMap(scope, childHashes);
+      childHashes.set(numId, canonicalScope.canonicalHash);
+    }
+  }
+  await visit(rootScope);
+  return childHashes;
+}
+
+/**
+ * Beautifies only the selected subset of components in the active circuit.
+ * Unselected components remain at their current positions; wires crossing
+ * the selection boundary are re-drawn orthogonally.
+ *
+ * @param {object[]} selectedComponents - Live component instances chosen by the user.
+ */
+async function triggerPartialBeautifyCircuit(selectedComponents) {
+  if (beautifyInProgress) return;
+
+  // Filter out annotations, intermediate nodes, and non-circuit elements
+  const validSelectedComponents = selectedComponents.filter(
+    (comp) =>
+      comp &&
+      typeof comp.objectType === "string" &&
+      comp.objectType !== "Wire" &&
+      comp.objectType !== "CircuitElement" &&
+      comp.objectType !== "Text" &&
+      comp.type !== 2, // exclude intermediate nodes
+  );
+
+  if (validSelectedComponents.length === 0) {
+    // Selection contained only annotations/wire-nodes → not a valid partial beautify
+    console.warn("[partialBeautifyCircuit] Skipped: selection contains no circuit components");
+    return;
+  }
+
+  // Capture starting scope to bind partial beautify to this circuit
+  const startingScope = globalScope;
+  const startingScopeId = startingScope.id;
+  const isStartingScopeRegistered = () => getScopeList()[startingScopeId] === startingScope;
+
+  // Enter protected try immediately after acquiring guard
+  beautifyInProgress = true;
+
+  let originalProject;
+  let nativeProjectBackup;
+  let preBackup;
+  let savedScopeState = new Map();
+  let layoutMutated = false;
+
+  try {
+    // ── Progress: Partial Beautification Start ──
+    showMessage("Partial Beautification started...");
+
+    // Snapshot before-state so the operation is undoable.
+    preBackup = JSON.stringify(backUp(startingScope));
+    if (startingScope.backups[startingScope.backups.length - 1] !== preBackup) {
+      startingScope.backups.push(preBackup);
+    }
+
+    // Save scope state (backups/history) and a native project backup for all scopes
+    // so rollback can always rebuild a clean, registered scopeList if importCanonical fails.
+    const scopes = Object.values(getScopeList());
+    try {
+      nativeProjectBackup = captureNativeProjectBackup(scopes);
+    } catch (e) {
+      console.error("[partialBeautifyCircuit] Failed to capture native project backup:", e);
+    }
+    savedScopeState = new Map(
+      scopes.map((scope) => [
+        String(scope.id),
+        {
+          backups: [...scope.backups],
+          history: [...scope.history],
+          testbenchData: scope.testbenchData,
+        },
+      ]),
+    );
+
+    // Snapshot FULL project canonical state for reliable restore (same as full beautify)
+    try {
+      originalProject = await canonicaliseProject(scopes);
+      originalProject = JSON.parse(JSON.stringify(originalProject));
+    } catch (e) {
+      console.error("[partialBeautifyCircuit] Failed to capture original project:", e);
+    }
+
+    const childHashes = await collectChildHashes(startingScope, getScopeList(), originalProject);
+
+    const { canonicalScope, instanceMap, instanceToId } =
+      await canonicaliseScopeWithInstanceMap(startingScope, childHashes);
+    const { netlist } = canonicalScope;
+    const { components, nets } = netlist;
+
+    // Store original canonical hash for logic integrity verification
+    const originalHash = canonicalScope.canonicalHash;
+    console.log(`[partialBeautifyCircuit] Original circuit canonical hash: ${originalHash}`);
+
+    // ── Progress: Beautification in progress ──
+    showMessage("Beautifying selected components...");
+
+    // Abort cleanly before mutating if startingScope was replaced/removed from
+    // scopeList. Benign tab focus changes keep startingScope registered and proceed.
+    if (!isStartingScopeRegistered()) {
+      console.warn("[partialBeautifyCircuit] Starting scope was replaced before layout, aborting");
+      return;
+    }
+
+    const layoutResult = await partialBeautifyCircuit(
+      validSelectedComponents,
+      components,
+      nets,
+      instanceMap,
+      instanceToId,
+      startingScope,
+      () => !isStartingScopeRegistered(),
+      () => {
+        layoutMutated = true;
+      },
+    );
+
+    if (!isStartingScopeRegistered()) {
+      console.warn("[partialBeautifyCircuit] Starting scope was replaced during layout, skipping verification");
+      return;
+    }
+
+    if (layoutResult?.status === "skipped") {
+      console.warn(`[partialBeautifyCircuit] Skipped: ${layoutResult.reason}`);
+      showMessage(`Partial beautification skipped: ${layoutResult.reason}`, 4000);
+      return;
+    }
+
+    // ── Progress: Beautification Done ──
+    showMessage("Partial beautification done");
+
+    // ── Progress: Post-Beautification Test Run ──
+    showMessage("Post-beautification logic integrity test running...");
+
+    const { canonicalScope: newScope } = await canonicaliseScopeWithInstanceMap(
+      startingScope,
+      childHashes,
+    );
+    if (!isStartingScopeRegistered()) {
+      console.warn("[partialBeautifyCircuit] Starting scope was replaced during verification, aborting");
+      return;
+    }
+    const newHash = newScope.canonicalHash;
+
+    if (newHash === originalHash) {
+      // ── Progress: Test Verified ──
+      showMessage("Test verified: logic integrity preserved");
+      console.log(`[partialBeautifyCircuit] Logic integrity VERIFIED: canonical hash preserved (${newHash})`);
+      scheduleBackup(startingScope);
+    } else {
+      // Hash mismatch - circuit logic was altered, revert using full project re-import
+      console.error(`[partialBeautifyCircuit] Logic integrity FAILED: hash changed!`);
+      console.error(`   Original: ${originalHash}`);
+      console.error(`   After:    ${newHash}`);
+
+      console.log("[partialBeautifyCircuit] Reverting circuit to pre-beautification state...");
+      const restored = await restorePreBeautifyState({
+        originalProject,
+        nativeProjectBackup,
+        savedScopeState,
+        targetFocusId: String(globalScope?.id ?? startingScopeId),
+      });
+
+      // Report restoration only after it succeeds
+      if (restored) {
+        showError("Test failed: logic integrity check failed — circuit restored");
+      } else {
+        showError("Test failed: logic integrity check failed — restoration failed");
+      }
+
+      // ── Progress: Try Full Beautification ──
+      showError("Partial beautification failed. Try full 'Beautify Circuit' (no selection) instead.", 5000);
+    }
+  } catch (err) {
+    console.error("[partialBeautifyCircuit] Error:", err);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (!isStartingScopeRegistered() || !layoutMutated) {
+      showError(`Partial Beautify Circuit failed: ${errMsg}`, 5000);
+      return;
+    }
+    const restored = await restorePreBeautifyState({
+      originalProject,
+      nativeProjectBackup,
+      savedScopeState,
+      targetFocusId: String(globalScope?.id ?? startingScopeId),
+    });
+    if (!restored && preBackup && isStartingScopeRegistered()) {
+      // Last-resort: ensure at least the pre-backup exists on the registered scope so undo is possible
+      if (startingScope.backups[startingScope.backups.length - 1] !== preBackup) {
+        startingScope.backups.push(preBackup);
+      }
+    }
+    // Show error for longer duration (5 seconds) so user can read it
+    const suffix = restored ? "" : " (restoration failed)";
+    showError(`Partial Beautify Circuit failed${suffix}: ${errMsg}`, 5000);
+  } finally {
+    // Release progress guard even if setup throws
+    beautifyInProgress = false;
+  }
 }
